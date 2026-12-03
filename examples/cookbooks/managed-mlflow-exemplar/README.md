@@ -1,8 +1,10 @@
-# Tracking fine-tune jobs with Crusoe Managed MLflow
+# Tracking LLM training jobs with Crusoe Managed MLflow
 
-[exemplar-performance](https://github.com/dsx-ai-factory/exemplar-performance/tree/v26.10.01) is NVIDIA's set of training and inference benchmarks. Its training recipes run through Megatron-Bridge, and Megatron-Bridge already has an MLflow client built in.
+[Exemplar-performance](https://github.com/dsx-ai-factory/exemplar-performance/tree/v26.10.01) is NVIDIA's set of training and inference benchmarks. Its training recipes run through Megatron-Bridge, and Megatron-Bridge already has an MLflow client built in.
 
-So adding tracking is not an integration project. You install the benchmark the way NVIDIA documents it, then add three environment variables and a few logger settings to the `llmb-run submit` command you were going to run anyway. Nothing in the benchmark changes, and the additions are the same on Slurm and on Kubernetes.
+So adding tracking is not an integration project. You install the benchmark the way NVIDIA documents it, then add three connection variables (plus one optional async-logging flag) and a few logger settings to the `llmb-run submit` command you were going to run anyway. Nothing in the benchmark changes, and the additions are the same on Slurm and on Kubernetes.
+
+The companion blog post runs the Nemotron 3.5 Lightning 30B pretraining recipe on 16 NVIDIA H200s under Crusoe Managed Slurm. This guide uses the same workload.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
@@ -11,19 +13,18 @@ So adding tracking is not an integration project. You install the benchmark the 
 
 ## What you need
 
-**A cluster on Crusoe Cloud**, either Slurm or Kubernetes. These are full-scale benchmarks: the Llama 3 70B LoRA fine-tune below wants 8 to 16 GPUs and about 1TB of disk for its 747GB checkpoint. The smallest training run of any recipe is 8 GPUs.
+**A cluster on Crusoe Cloud**, either Slurm or Kubernetes. Our test cluster was two nodes with 8 H200s each, running [Crusoe Managed Slurm](https://docs.crusoe.ai/orchestration/slurm/overview).
 
-**GPUs that the recipes cover.** v26.10.01 publishes workload tables for GB300, GB200, B300, B200 and H100 only. There is no A100 table, and `GPU_TYPE` does not accept one.
+**GPUs that the recipe covers.** v26.10.01 publishes workload tables for GB300, GB200, B300, B200 and H100. There is no A100 table, and the installer does not accept one. H200 is Hopper, so on an H200 cluster pick `h100` when the installer asks for the GPU type. For Nemotron 3.5 Lightning 30B (`pretrain_nemotron3.5`, size `30b`) that gives:
 
-**Kubernetes narrows that further.** Scheduler support is set per workload, and most recipes are Slurm only. At v26.10.01 the Kubernetes-capable training workloads are:
-
-| GPU family | Workloads that run on Kubernetes | Smallest scale |
+| GPU family | Precisions | Scales (exact) |
 | --- | --- | --- |
-| GB300 | Qwen3 30B, Nemotron 3.5 Lightning, Llama 3.1 8B MLPerf, Llama 3.1 70B, GPT OSS 120B, Nemotron 3 Super, DeepSeek V4 Flash | 8 GPUs |
-| GB200, B300, B200 | Nemotron 3.5 Lightning, DeepSeek V4 Flash | 8 GPUs |
-| H100 | none, every H100 training workload is Slurm only | n/a |
+| GB300, GB200, B300, B200 | bf16, fp8 | 8, 16, 32, 64 GPUs |
+| H100, H200 | bf16 only | 16, 32, 64 GPUs |
 
-So if your Kubernetes cluster is H100 or older, use the Slurm path instead. The MLflow settings in step 4 are the same either way.
+So on Hopper the smallest run is 16 GPUs, which is two 8-GPU nodes. The recipe trains on synthetic data, so there is no dataset or checkpoint to download, only the tokenizer and model config.
+
+**Either scheduler works for this workload.** Scheduler support is set per workload, and most exemplar-performance training recipes are Slurm only. Nemotron 3.5 Lightning is one of the few that also runs on Kubernetes: its `metadata.yaml` sets `execution_targets: [slurm, kubernetes]` with no per-GPU override, so H100 and H200 are included. Other recipes pin H100 to `[slurm]` because their H100 configs use pre-nvcre Megatron-Bridge commits; this one does not. Our tested run was on Slurm. If you want to try a different recipe on Kubernetes, check `execution_targets` in its `metadata.yaml` first: at v26.10.01 every other Kubernetes-capable training workload is Blackwell only.
 
 **The software exemplar-performance expects.** The full list is in its [Prerequisites](https://github.com/dsx-ai-factory/exemplar-performance/tree/v26.10.01#prerequisites). Split by where it has to be:
 
@@ -36,7 +37,7 @@ So if your Kubernetes cluster is H100 or older, use the Slurm path instead. The 
 
 **A Managed MLflow workspace and a Crusoe API key**, both created in the [Crusoe Console](https://console.crusoecloud.com/). Managed MLflow is in private preview, so [request access](https://www.crusoe.ai/managed-mlflow/request) if your organization does not have it yet.
 
-**A Hugging Face token** with approved access to the gated model you plan to run, for example [Llama 3 70B](https://huggingface.co/meta-llama/Meta-Llama-3-70B-Instruct). Approval is not automatic and can take a day.
+**A Hugging Face token.** The installer prompts for `HF_TOKEN` and uses it to fetch the tokenizer and config without hitting unauthenticated rate limits. The [Nemotron 3.5 Lightning repo](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) is not gated, so no access request is needed.
 
 ## 1. Get to the cluster
 
@@ -78,7 +79,7 @@ helm upgrade -i kai-scheduler \
 
 ### Both schedulers: install the benchmark
 
-On Slurm, run this from a compute node rather than the login node, since it pulls large container images and downloads the checkpoint.
+On Slurm, run this from a compute node rather than the login node, since it pulls large container images.
 
 ```bash
 sudo apt-get install -y git-lfs
@@ -97,11 +98,11 @@ Cluster Type
  'kubernetes': Jobs run as Kubernetes WorkloadRun custom resources (nvcre/nvcrectl).
 ```
 
-After that it asks for a workload directory, which becomes `$LLMB_INSTALL` and holds every artifact from here on, and for the workloads to install. Slurm also asks for your account and partition. Kubernetes asks for the namespace to submit into, a kubeconfig path, image pull secret names, an NGC API key if you named pull secrets, an optional PVC, and whether to run `nvcrectl setup init`. Answers are written to `cluster_config.yaml` in `$LLMB_INSTALL`.
+After that it asks for the GPU type (`h100` for an H200 cluster), a workload directory, which becomes `$LLMB_INSTALL` and holds every artifact from here on, and the workloads to install. Select `pretrain_nemotron3.5`. Slurm also asks for your account and partition. Kubernetes asks for the namespace to submit into, a kubeconfig path, image pull secret names, an NGC API key if you named pull secrets, an optional PVC, and whether to run `nvcrectl setup init`. Answers are written to `cluster_config.yaml` in `$LLMB_INSTALL`.
 
 It needs a terminal, so do not pipe anything into it. If it exits with `Error: EOFError`, it was reading a prompt from an empty stdin.
 
-Check the install:
+Check the install. On an H100 or H200 cluster it should list:
 
 ```bash
 # source ../llmb_venv/bin/activate
@@ -109,18 +110,10 @@ Check the install:
 Available workloads:
 ==================================================
 
-finetune_llama3:
-  70b:
-    Data types: bf16, fp8
-    Scales: 8, 16 (exact matches only)
-
-pretrain_llama3.1:
-  70b:
-    Data types: bf16, fp8
-    Scales: 64, 128, 256, 512
-  405b:
-    Data types: bf16, fp8
-    Scales: 1024
+pretrain_nemotron3.5:
+  30b:
+    Data types: bf16
+    Scales: 16, 32, 64 (exact matches only)
 
 ```
 
@@ -137,7 +130,7 @@ export MLFLOW_WORKSPACE=<your workspace name>
 export EXPERIMENT=<your experiment name>
 ```
 
-`MLFLOW_WORKSPACE` is what puts the run in your team's workspace. A workspace is MLflow's multi-tenancy boundary, so experiments, runs and registered models inside one are not visible from any other.
+`MLFLOW_WORKSPACE` is what puts the run in your team's workspace. A workspace is MLflow's multi-tenancy boundary, so experiments, runs and registered models inside one are not visible from any other. Setting it makes the client attach an `X-MLflow-Workspace` header to every request.
 
 ## 4. Submit the benchmark with tracking on
 
@@ -145,34 +138,38 @@ The `--env` flags carry the connection into the job. The `--mbridge-arg` setting
 
 ### Slurm
 
-The Llama 3 70B LoRA fine-tune, which is the workload in the companion blog post. It is Slurm only.
+The command from the companion blog post: Nemotron 3.5 Lightning 30B, bf16, 16 GPUs.
 
 ```bash
 cd $LLMB_INSTALL
-llmb-run submit -w finetune_llama3 -s 70b --dtype bf16 --scale 16 \
+llmb-run submit -w pretrain_nemotron3.5 -s 30b --dtype bf16 --scale 16 \
   --env MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
   --env MLFLOW_TRACKING_TOKEN="$MLFLOW_TRACKING_TOKEN" \
   --env MLFLOW_WORKSPACE="$MLFLOW_WORKSPACE" \
+  --env MLFLOW_ENABLE_ASYNC_LOGGING=true \
   --mbridge-arg "logger.mlflow_experiment=$EXPERIMENT" \
-  --mbridge-arg 'logger.mlflow_run_name=llama3-70b-lora-bf16-16gpu-job$SLURM_JOB_ID' \
+  --mbridge-arg 'logger.mlflow_run_name=pretrain-nemotron3.5-bf16-16gpu-job$SLURM_JOB_ID' \
   --mbridge-arg 'logger.mlflow_tags={slurm_job_id:job$SLURM_JOB_ID}' \
   --mbridge-arg logger.mlflow_log_artifacts=false
 ```
 
-Run it again with `--dtype fp8` to get a second run to compare against.
+`$SLURM_JOB_ID` sits inside single quotes so that your shell leaves it alone and it is filled in inside the job. `MLFLOW_ENABLE_ASYNC_LOGGING` makes the client send metrics in the background so logging does not add to step time. `logger.mlflow_log_artifacts=false` keeps checkpoints out of the tracking server, which is for metadata, not large model binaries.
+
+On Blackwell you can run it again with `--dtype fp8` to get a second run to compare against. On Hopper the recipe is bf16 only, so vary `--scale` instead.
 
 ### Kubernetes
 
-`finetune_llama3` is Slurm only, so pick one of the Kubernetes-capable workloads from the table in [What you need](#what-you-need). The command below is the repo's own Kubernetes example, which needs GB300 and at least 8 GPUs. The MLflow additions are identical to the Slurm ones:
+The same workload and the same MLflow additions. There is no `SLURM_JOB_ID` in a pod, so drop the job ID from the run name and the tags:
 
 ```bash
 cd $LLMB_INSTALL
-llmb-run submit -w pretrain_qwen3 -s 30b_a3b --dtype bf16 --scale 8 \
+llmb-run submit -w pretrain_nemotron3.5 -s 30b --dtype bf16 --scale 16 \
   --env MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
   --env MLFLOW_TRACKING_TOKEN="$MLFLOW_TRACKING_TOKEN" \
   --env MLFLOW_WORKSPACE="$MLFLOW_WORKSPACE" \
+  --env MLFLOW_ENABLE_ASYNC_LOGGING=true \
   --mbridge-arg "logger.mlflow_experiment=$EXPERIMENT" \
-  --mbridge-arg "logger.mlflow_run_name=qwen3-30b-bf16-8gpu" \
+  --mbridge-arg "logger.mlflow_run_name=pretrain-nemotron3.5-bf16-16gpu" \
   --mbridge-arg logger.mlflow_log_artifacts=false
 ```
 
@@ -193,19 +190,33 @@ kubectl get pods -n <namespace>
 kubectl logs -f <pod-name> -n <namespace>
 ```
 
+The recipe runs 50 steps by default and then stops.
+
 ## 6. What lands in MLflow
 
 Open the MLflow UI from the Crusoe Console and pick your workspace and experiment.
 
-Each run carries the flattened training configuration as params: model shape, parallelism, optimizer, dataset, precision, every field Megatron-Bridge resolves at startup. That is several hundred keys, and the exact number depends on the recipe. Putting a bf16 run and an fp8 run side by side shows which values differ.
+Each run carries the flattened training configuration as params: model shape, parallelism, optimizer, dataset, precision, every field Megatron-Bridge resolves at startup. Our Nemotron 3.5 run had 805 of them. Put two runs side by side and the UI shows which values differ.
 
-Metrics stream in alongside, one point per logging interval: `lm loss`, `iteration-time`, `grad-norm`, `learning-rate`, `batch-size`, `loss-scale` and `samples vs steps`, plus `val/lm loss` when validation runs. The `slurm_job_id` tag and the run name ending in the job ID are filled in from the scheduler's environment, which is what lets you line a run in the dashboard up against `sacct` or `kubectl logs` and the job's log directory.
+Metrics stream in alongside, one point per logging interval. Seven come from any Megatron-Bridge run: `lm loss`, `iteration-time`, `grad-norm`, `learning-rate`, `batch-size`, `loss-scale` and `samples vs steps`. Nemotron 3.5 adds eight more that nobody asked for, because Megatron-Bridge logs whatever the model reports:
+
+- `load_balancing_loss` and `seq_load_balancing_loss`, from the mixture-of-experts routing
+- loss, acceptance rate and cumulative acceptance rate for each of the two multi-token prediction (MTP) layers
+
+On Slurm, the `slurm_job_id` tag and the run name ending in the job ID are filled in from the scheduler's environment. That is what lets you line a run in the dashboard up against `sacct` and the job's log directory.
+
+For reference, our run on 16 H200s:
+
+| Slurm job | Precision | Step time (s) | Final lm loss |
+| --- | --- | --- | --- |
+| 41 | bf16 | 18.68 | 0.0195 |
 
 ## References
 
 - [exemplar-performance v26.10.01](https://github.com/dsx-ai-factory/exemplar-performance/tree/v26.10.01)
-- [Llama 3 fine-tune recipe](https://github.com/dsx-ai-factory/exemplar-performance/blob/v26.10.01/llama3/finetune/README.md)
+- [Nemotron 3.5 Lightning recipe](https://github.com/dsx-ai-factory/exemplar-performance/blob/v26.10.01/nemotron3.5/README.md)
 - [llmb-run options](https://github.com/dsx-ai-factory/exemplar-performance/blob/v26.10.01/cli/llmb-run/README.md)
+- [Getting started with Crusoe Managed MLflow](https://www.crusoe.ai/resources/blog/getting-started-crusoe-managed-mlflow)
 - [Crusoe Managed MLflow cookbook](../managed-mlflow/)
 - [Megatron-Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge)
 - [Cookbooks](../)
