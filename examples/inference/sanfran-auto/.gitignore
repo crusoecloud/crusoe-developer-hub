@@ -1,0 +1,8 @@
+.env
+.env.*
+.vercel
+.claude
+__pycache__/
+runs/
+recordings/
+.DS_Store

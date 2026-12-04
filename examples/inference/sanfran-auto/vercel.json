@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "",
+  "outputDirectory": "web",
+  "functions": {
+    "api/chat.js": { "maxDuration": 30 },
+    "api/health.js": { "maxDuration": 15 }
+  }
+}

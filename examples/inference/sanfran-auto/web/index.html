@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>SanFran Auto, powered by GLM-5.4 on Crusoe Managed Inference</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-stage="menu">
+<canvas id="map" aria-label="The city"></canvas>
+
+<div class="hud" id="hud">
+  <div class="pilot" id="pilot">
+    <div class="pilot-face" id="pilot-face"></div>
+    <div class="pilot-id">
+      <b>Kai</b>
+      <span id="pilot-model"></span>
+      <small id="pilot-stats"></small>
+    </div>
+    <div class="bubble hidden" id="bubble"><p id="bubble-text"></p></div>
+  </div>
+
+  <div class="goal hidden" id="goal">
+    <svg id="goal-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 12h-5.5v10h-7V12H3z"/></svg>
+    <b id="goal-name"></b>
+    <span id="goal-dist"></span>
+  </div>
+
+  <div class="score">
+    <b id="cash">$0</b>
+    <span id="loot" class="hidden"></span>
+    <div class="heat" id="heat" role="img" aria-label="Heat 0 of 5"><i></i><i></i><i></i><i></i><i></i></div>
+  </div>
+
+  <ul class="party" id="party"></ul>
+
+  <div class="feed" id="feed"></div>
+
+  <div class="corner">
+    <div class="status">
+      <div class="strikes" id="strikes" role="img" aria-label="Strikes 0 of 3"><i></i><i></i><i></i></div>
+      <span id="jobno"></span>
+      <div class="bar" title="Time left on this job"><i id="window"></i></div>
+    </div>
+    <div class="transport">
+      <button id="pause" type="button">Pause</button>
+      <button id="speed" type="button" title="Change speed">1×</button>
+      <button id="quit" type="button">Menu</button>
+    </div>
+  </div>
+</div>
+
+<div class="brand" id="brand"></div>
+
+<div class="stamp" id="stamp" aria-hidden="true"><span id="stamp-text"></span></div>
+
+<div class="talk hidden" id="talk">
+  <div class="talk-bust" id="talk-bust"></div>
+  <div class="talk-box">
+    <b class="plate" id="talk-who"></b>
+    <p id="talk-text"></p>
+    <i class="next" aria-hidden="true"></i>
+  </div>
+</div>
+
+<div class="select hidden" id="select"></div>
+<div class="finale hidden" id="finale"></div>
+
+<form class="title" id="title">
+  <div class="title-inner">
+    <h1 class="logo"><span>SanFran</span><span>Auto</span></h1>
+    <p class="powered" id="powered"></p>
+    <p class="pitch">Five jobs in a foggy bay city. One getaway car. One crew member talking to the police. The model drives.</p>
+    <div class="setup">
+      <label>Driver model<input id="model" spellcheck="false" autocomplete="off"></label>
+      <label>Thinking<select id="effort"></select></label>
+      <label>Seed<input id="seed" placeholder="Random" inputmode="numeric" autocomplete="off"></label>
+      <label id="code-wrap" class="hidden">Access code<input id="code" type="password" autocomplete="off"></label>
+    </div>
+    <p class="keyline" id="keyline"></p>
+    <button class="go" type="submit">Start the night</button>
+  </div>
+</form>
+
+<script src="backend.js"></script>
+<script src="game.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

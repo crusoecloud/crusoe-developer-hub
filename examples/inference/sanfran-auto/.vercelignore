@@ -1,0 +1,13 @@
+*.py
+__pycache__
+requirements.txt
+env.example
+runs
+recordings
+tools
+docs
+.claude
+.env
+.env.*
+README.md
+LICENSE
