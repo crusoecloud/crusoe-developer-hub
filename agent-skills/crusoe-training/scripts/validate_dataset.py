@@ -21,8 +21,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-MAX_FILE_BYTES = 3 * 1024**3
-SIZE_WARN_BYTES = int(2.5 * 1024**3)
+MAX_FILE_BYTES = 16 * 1024**3
+SIZE_WARN_BYTES = int(14 * 1024**3)
 CHARS_PER_TOKEN = 3.5
 VALID_ROLES = {"system", "user", "assistant", "tool"}
 SPLIT_SEED = 42
@@ -142,9 +142,9 @@ def load_rows(path: Path) -> tuple[list[tuple[int, dict]], list[Issue]]:
         return [], issues
     size = os.path.getsize(path)
     if size > MAX_FILE_BYTES:
-        issues.append(Issue("error", None, f"file is {size / 1e9:.2f} GB; the limit is 3 GB"))
+        issues.append(Issue("error", None, f"file is {size / 1024**3:.2f} GiB; the limit is 16 GiB"))
     elif size > SIZE_WARN_BYTES:
-        issues.append(Issue("warning", None, f"file is {size / 1e9:.2f} GB, close to the 3 GB limit"))
+        issues.append(Issue("warning", None, f"file is {size / 1024**3:.2f} GiB, close to the 16 GiB limit"))
     if path.suffix.lower() == ".parquet":
         return load_parquet_rows(path, issues)
     return load_jsonl_rows(path, issues)
