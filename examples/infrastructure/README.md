@@ -7,6 +7,7 @@ Provision compute, prepare storage, configure networking, and operate clusters f
 | <div align="center">Task</div> | <div align="center">Example</div> | <div align="center">Prerequisites</div> |
 | --- | --- | --- |
 | Provision a GB200 NVL72 rack with Terraform, then validate IMEX, GEMM, and multi-node NVLink NCCL with Ansible | [GB200 NVL72 validation](gb200-nvl72-validation/) | GB200 capacity in one NVLink domain, Crusoe CLI, Terraform, Ansible |
+| Serve an open-source LLM as a decision model using vLLM | [Self-hosted decision model](self-hosted-decision-model/) | An NVIDIA GPU with at least 24 GB of memory, uv |
 
 ## Related workflows in the Solutions Library
 

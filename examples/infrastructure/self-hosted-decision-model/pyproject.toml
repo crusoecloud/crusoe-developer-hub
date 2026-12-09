@@ -1,0 +1,21 @@
+[project]
+name = "self-hosted-decision-model"
+version = "0.1.0"
+description = "Turn an open-source LLM into a decision model, served with vLLM on one GPU VM"
+requires-python = "==3.12.*"
+dependencies = [
+    "vllm",          # inference server (OpenAI-compatible API)
+    "openai",        # client for that API
+    "pandas",        # result tables
+    "jupyterlab",    # Jupyter server the notebook's kernel runs in
+    "ipykernel",
+    "ipywidgets",    # progress bars in the notebook
+]
+
+[tool.uv]
+# vLLM ships Linux x86_64 CUDA wheels only, so lock for the GPU VM.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+package = false
+# FlashInfer compiles a few kernels on first start with the nvcc from this environment.
+# Keep that nvcc on the same CUDA 13.0 release as PyTorch's CUDA libraries, or the build fails.
+constraint-dependencies = ["nvidia-cuda-nvcc==13.0.*", "nvidia-cuda-crt==13.0.*"]
