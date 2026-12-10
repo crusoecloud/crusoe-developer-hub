@@ -32,17 +32,12 @@ The SDK they all use, `crusoe-post-training`, installs from PyPI.
 
 ## Supported models
 
-The notebooks use these base models. Pass the name exactly as written wherever the SDK takes
-a `base_model`.
-
-| Model | Used in |
-| --- | --- |
-| `Qwen/Qwen3.8-27B` | 01 |
-| `Qwen/Qwen3.5-9B` | 02, and 04 when serving 02's adapter |
-| `Qwen/Qwen3.5-9B-Base` | 03, 05 |
+Crusoe Managed Post-Training supports GLM, DeepSeek, Kimi, Qwen, Inkling, Nemotron, Gemma,
+and more. See the [supported models page](https://docs.crusoe.ai/managed-post-training/supported-models).
 
 The list of supported models will change as models are added. Ask the service for the
-current list, with each model's recipes, context length and maximum LoRA rank. A
+current list, with each model's recipes, context length and maximum LoRA rank, and pass a
+model's name exactly as it is listed wherever the SDK takes a `base_model`. A
 `ServiceClient` built with no config reserves no GPUs, so this is free:
 
 ```python
