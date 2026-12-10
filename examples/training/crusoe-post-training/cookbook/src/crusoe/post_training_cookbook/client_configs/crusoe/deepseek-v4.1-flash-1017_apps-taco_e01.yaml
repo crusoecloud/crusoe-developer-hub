@@ -1,0 +1,101 @@
+# ─── DeepSeek-V4.1-Flash-1017 × APPS+TACO — experiment 01 (GSPO, LoRA r16 attention + experts) ──────────
+#
+# The CLIENT recipe, ported from qwen3.6-35b-a3b_apps-taco_e01.yaml (same data, rewards and GRPO settings)
+# with three model-specific changes: the packaged chat template (the base's tokenizer ships none), rank 16
+# (the rank the SFT gates trained at, below the default row's cap of 128), and LoRA on the experts as well as
+# attention (the surface the SFT gates trained).
+#
+# Run:  export CRUSOE_API_KEY=<your key>
+#       python -m crusoe.post_training_cookbook.training --config <this file> \
+#           --set paths.data=... --set paths.output_dir=...
+
+paths:
+  model_name:     deepseek-v4.1-flash-1017_apps-taco_e01
+  data:           /tmp/apps_taco_train.jsonl
+  output_dir:     /tmp/deepseek-v4.1-flash-1017_apps-taco_e01
+
+data:
+  shuffle: true
+  # The tokenizer has no chat_template; this one renders the producer's encoding (encoding/encoding.py).
+  chat_template: deepseek_v4_1_flash
+  chat_template_kwargs:
+    enable_thinking: false        # thinking_mode "chat": the answer follows </think> at once
+
+service:
+  backend:     crusoe
+  base_model:  deepseek-ai/DeepSeek-V4.1-Flash-1017
+  train_attn:  true
+  train_mlp:   true
+
+lora:
+  rank: 16
+
+rollout:
+  num_rollout:          200
+  batch_size:           28
+  n_samples_per_prompt: 10
+  max_response_len:     4096
+  max_prompt_len:       2048
+  # 1.0: the head scores training log-probs at temperature 1.0, so any other value biases the ratio.
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:             importance_sampling   # sent to the head as loss_fn ppo
+  loss_mode:           gspo                  # sequence-level ratio
+  eps_clip:            0.2
+  eps_clip_high:       0.28
+  dynamic_sampling:    true
+  oversample_factor:   2.0
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    false
+  kl_loss_coef:        0.001
+  kl_loss_type:        low_var_kl
+
+optimizer:
+  # The Qwen3.6 recipe's lr at the service's fixed alpha 32; it measured the update following alpha x lr.
+  lr:              1.6e-5
+  min_lr:          1.6e-6
+  lr_decay_iters:  800
+  lr_warmup_iters: 15
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+reward:
+  max_test_cases:   10
+  num_workers:      128
+  nproc:            64
+  cpu_timeout_sec:  3
+  wall_timeout_sec: 3
+  mem_mb:           256
+  distributed:      false
+  overlong_penalty_factor: 0.5
+
+training:
+  save_interval: 50
+
+logging:
+  eval_interval:             10
+  n_samples_per_eval_prompt: 2
+  eval_temperature:          0.5
+  eval_max_prompts:          64
+  eval_datasets:
+    code_val_easy: /tmp/apps_taco_val_easy.jsonl
+    code_val_mid:  /tmp/apps_taco_val_mid.jsonl
+    code_val_hard: /tmp/apps_taco_val_hard.jsonl
+    humaneval:     /tmp/humaneval.jsonl
+
+debug:
+  rollout_batch_size:   4
+  n_samples_per_prompt: 2
+  max_response_len:     256
+  num_rollout:          3
+  n_samples_per_eval_prompt: 1
+
+async_config:
+  max_steps_off_policy: 1

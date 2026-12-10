@@ -1,0 +1,76 @@
+[project]
+name = "crusoe-post-training-cookbook"
+version = "0.3.1"
+description = "Recipes, data pipeline and GRPO driver over the crusoe-post-training SDK"
+readme = "README.md"
+# Same floor as the SDK: crusoe-post-training is >=3.11,<3.14, and a >=3.10 package cannot
+# resolve against it. Driver-box code, not engine code — nothing here imports torch, ray
+# or CUDA at module scope; the heavy paths are extras, resolved on use.
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # A floor, not a pin: crusoe-post-training is pre-1.0 and versions independently on main, but a
+    # bare name lets any future breaking SDK version resolve into the published wheel.
+    "crusoe-post-training>=0.1.0rc1,<0.2",
+    "numpy>=1.24",
+    "pyyaml>=6",
+    # tokenizer for data.Renderer / render_prompt on the client side
+    "transformers>=4.40",
+    # apply_chat_template renders through jinja2, and transformers 5 no longer installs it: without
+    # this line every chat-template recipe dies on its first prompt after provisioning.
+    "jinja2>=3.1",
+    # Kimi K2.6's tokenizer is remote code that imports tiktoken; without it get_tokenizer() fails on that base.
+    "tiktoken>=0.7",
+    # weights.convert_lora_adapter fetches a Hub base's config.json and weight index, never its weights.
+    "huggingface_hub>=0.34",
+]
+
+[project.optional-dependencies]
+# `crusoe.post_training_cookbook.datasets` corpus construction. `datasets<3` — the APPS/TACO
+# upstreams still ship loading SCRIPTS, which 3.0 removed support for. The pure half of the
+# loader (convert, schema, splitting, fingerprints) needs none of this; only the BUILD half
+# does, which is why the dev group carries pandas/pyarrow too.
+data = ["datasets<3.0", "pandas", "pyarrow>=19", "huggingface_hub"]
+# tracking.py degrades gracefully without any of these. tensorboardX, not torch's
+# SummaryWriter: the driver env has no torch.
+logging = ["wandb", "mlflow", "tensorboardX"]
+# scoring.distributed's scorer actors (scoring.shard is imported BY ray workers)
+ray = ["ray[default]"]
+# The IFEval/IFBench reward (`reward.kind: ifeval`). These are what the VENDORED ifevalg
+# registry imports, so they became this package's problem when the registry moved in here --
+# they were previously hand-installed in a driver venv, which is exactly how a `uv sync` once
+# removed them mid-experiment. An extra, not a base dependency: a recipe using the code
+# reward should not pay for a language detector.
+#
+# NOT declarable here: the `ifbench` registry, which grades the OOD eval set. It is not on
+# PyPI, so it cannot be a dependency of a published wheel; install it explicitly and pin the
+# sha, because the registry defines which constraints are checkable and an unpinned grader
+# silently changes the metric:
+#   pip install "ifbench @ git+https://github.com/allenai/IFBench@db69a6f05689830b0068b8f1529ebcfd2f3b164c"
+ifeval = ["langdetect==1.0.9", "nltk>=3.9", "immutabledict>=4", "absl-py>=2"]
+[dependency-groups]
+# `pandas`/`pyarrow` are here, not only in the `data` extra, because 11 tests build TACO
+# parquet fixtures to exercise the apps/taco BUILD path — the corpus-integrity path this
+# package exists to make checkable. CI runs `uv sync --dev` with no extras, so without them
+# those tests fail on import and the build path is the one thing never covered. The runtime
+# requirement is unchanged: nothing outside a build needs pandas.
+dev = ["pytest>=8", "pytest-cov", "ruff", "pandas", "pyarrow>=19"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# `crusoe` is a namespace package shared with the SDK: no `crusoe/__init__.py` may ship.
+[tool.hatch.build.targets.wheel]
+packages = ["src/crusoe"]
+# The recipes ship with the package (client_configs/crusoe/*.yaml resolve through
+# importlib.resources -- see training.RECIPE_PACKAGE, the only copy of that path).
+artifacts = ["*.yaml", "*.ipynb", "*.jinja"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+

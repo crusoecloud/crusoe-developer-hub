@@ -1,0 +1,99 @@
+# ─── DeepSeek-V4.1-Flash-1017 × IF-RLVR — experiment 01 (GRPO, LoRA r16 attention + experts) ─────────────
+#
+# The CLIENT recipe, ported from qwen3.8-27b_ifbench_e01.yaml (same data, IFEval/IFBench reward and GRPO
+# settings) with the packaged chat template (the base's tokenizer ships none), attention LoRA beside the
+# experts (the surface the SFT gates trained), and evals every 20 steps instead of 10.
+#
+# Run:  python -m crusoe.post_training_cookbook.training --config <this file> --set paths.data=... --set paths.output_dir=...
+
+paths:
+  model_name:     deepseek-v4.1-flash-1017_ifbench_e01
+  data:           /tmp/if_train.jsonl
+  val_data:       /tmp/if_val_indist.jsonl
+  output_dir:     /tmp/deepseek-v4.1-flash-1017_ifbench_e01
+
+data:
+  shuffle: true
+  chat_template: deepseek_v4_1_flash
+  chat_template_kwargs:
+    enable_thinking: false
+
+service:
+  backend:     crusoe
+  base_model:  deepseek-ai/DeepSeek-V4.1-Flash-1017
+  train_attn:  true
+  train_mlp:   true
+
+lora:
+  rank: 16
+
+rollout:
+  num_rollout:          100
+  batch_size:           16          # 16 x 16 = 256 sequences/step
+  n_samples_per_prompt: 16
+  max_response_len:     2048
+  max_prompt_len:       2048
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+grpo:
+  loss_fn:             importance_sampling
+  loss_mode:           token
+  dynamic_sampling:    true          # oversample, keep live (mixed-reward) groups first
+  oversample_factor:   2.0
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    true
+  # NO eps_clip / eps_clip_high, so the driver clips at its default 0.2/0.2 (ppo 0.8/1.2); the
+  # reported results came from this driver at that default. The recipe was first tuned with
+  # unclipped importance_sampling, which this driver cannot reproduce. Setting the clip keys
+  # changes the objective, so a different range is a NEW experiment.
+
+reward:
+  # `ifeval` -> scoring/ifeval.py (verifiable constraint checks); `code` is the sandbox
+  # scorer. No sandbox and no subprocess here: the checks are pure python and run in
+  # microseconds, so the ray fan-out the code arms need would be pure overhead. On the code
+  # runs reward was 60-78% of step time; here it is ~0.7%.
+  kind:                    ifeval
+  distributed:             false
+  num_workers:             64
+  # OFF: length shaping is the confound under test. This recipe's gain arrives with a 5x
+  # response-length collapse, so a length penalty would make the cause unattributable.
+  overlong_penalty_factor: 0.0
+
+optimizer:
+  # 6e-5 CONSTANT, tuned at LoRA scale 2.0, which is what the service's alpha 32 gives at r16.
+  # Two independent drivers on this lr tracked each other to a mean 1.5 pts on IFBench.
+  lr:              6.0e-5
+  min_lr:          6.0e-5
+  lr_decay_iters:  0
+  lr_warmup_iters: 15
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+training:
+  save_interval: 20        # eval-aligned, so a scored checkpoint is always retained
+
+logging:
+  eval_interval:             20
+  n_samples_per_eval_prompt: 2
+  eval_temperature:          1.0
+  # 541 = NO TRUNCATION. The three sets are ifbench 300 / ifeval 541 / indist 256, so every
+  # row of each is scored (n = 600 / 1082 / 512 at 2 samples). 300 here would silently
+  # truncate ifeval and make the number incomparable to a full-set one.
+  eval_max_prompts:          541
+  eval_datasets:
+    ifbench_test:  /tmp/ifbench_test.jsonl
+    ifeval:        /tmp/ifeval.jsonl
+    if_val_indist: /tmp/if_val_indist.jsonl
+
+# `--mode debug_minimal` overlays these onto rollout/logging for a plumbing check
+debug:
+  rollout_batch_size:   4
+  n_samples_per_prompt: 2
+  max_response_len:     256
+  num_rollout:          3
+  n_samples_per_eval_prompt: 1

@@ -1,0 +1,141 @@
+# ─── Qwen3.8-27B × IFBench — experiment 01 (GRPO, LoRA r16, 100 steps) ──────────────
+#
+# This file is the CLIENT recipe: everything in it is read by crusoe.post_training_cookbook (the
+# driver) and nothing else. Where the model runs — GPUs, parallelism, trainer backend,
+# sampler engine — is the SERVICE's business and lives in the model spec the service was
+# brought up with. A key the driver does not read is refused at load, not carried along.
+#
+# BUILD THE DATA FIRST. One command writes all four files, no absolute paths assumed:
+#   python -m crusoe.post_training_cookbook.datasets if_multi --outdir /tmp/ifbench
+# which produces if_train.jsonl, if_val_indist.jsonl, ifbench_test.jsonl and ifeval.jsonl.
+# Verify a build against its recorded fingerprint before trusting a number from it:
+#   python -m crusoe.post_training_cookbook.datasets if_multi --outdir /tmp/ifbench --check
+#
+# UNPINNED, and it matters: the three upstream sets (allenai/IF_multi_constraints_upto5,
+# allenai/IFBench_test, google/IFEval) are loaded with no `revision=`, so a rebuild is not
+# guaranteed to reproduce the recorded corpus. Same debt as the APPS/TACO path, and the
+# reason --check exists.
+#
+# Run:  export CRUSOE_API_KEY=<your key>
+#       python -m crusoe.post_training_cookbook.training --config <this file> \
+#           --set paths.data=/tmp/if_train.jsonl --set paths.output_dir=...
+#       # base_model must match the name the service gives the model; a mismatch is
+#       # refused with a 400 naming both strings, rather than training the wrong weights.
+#
+
+paths:
+  model_name:     qwen3.8-27b_ifbench_e01           # run name (wandb experiment, output subdir)
+  data:           /tmp/if_train.jsonl               # from `datasets if_multi --outdir <dir>`
+  val_data:       /tmp/if_val_indist.jsonl          # same build; the md5(prompt) % 64 slice
+  output_dir:     /tmp/qwen3.8-27b_ifbench_e01
+
+data:
+  shuffle: true
+  chat_template_kwargs:
+    # Thinking OFF. This is a MEASUREMENT CHOICE, not the model's best setting: it makes the
+    # RL delta readable at a 2048-token cap. Measured on the base model over all 300 IFBench
+    # prompts, thinking-off/2048 scores .41 while thinking-on/32768 scores .79 — the vendor's
+    # reported 79.5 is the latter regime. Do NOT quote a number from this recipe against the
+    # model card.
+    enable_thinking: false
+
+# ─── which service, which base ─────────────────────────────────────────────────
+service:
+  # `crusoe` = the Crusoe Managed Post-Training service, the only backend. No base_url here: the address
+  # is a property of the cluster you brought up, not of the recipe — export CRUSOE_BASE_URL.
+  backend:     crusoe
+  base_model:  Qwen/Qwen3.8-27B        # must be in the service's training_client_base_models
+  # TRUE, and this recipe was tuned with it. The client defaults this to FALSE when the recipe
+  # omits it, so leaving it out is not a neutral omission -- it silently trains a different
+  # parameter set.
+  #
+  # IT MATTERS MORE ON THIS BASE THAN ON ANY OTHER. Qwen3.8-27B is a dense gated-DeltaNet
+  # hybrid: 48 of its 64 layers are GDN and take NO attention adapter, so attention-only LoRA
+  # reaches 16 of 64 layers. MLP LoRA is servable here, unlike the MoE siblings whose expert
+  # adapters cannot hot-load into the sampler -- which is why those recipes correctly omit this key
+  # and this one must not.
+  train_mlp:   true
+
+lora:
+  # r16: the service applies alpha 32 at every rank, so the LoRA scale is 2.0, the scale the
+  # lr below was tuned at. Alpha is not a wire field; the service fixes it. The rank must also
+  # stay within the service's cap for this model (64): an over-cap adapter trains fine and is
+  # then refused at sampler load with a 400 naming the rank.
+  rank: 16
+
+rollout:
+  num_rollout:          100
+  batch_size:           16          # 16 x 16 = 256 sequences/step
+  n_samples_per_prompt: 16
+  max_response_len:     2048
+  max_prompt_len:       2048
+  # 1.0 and constant: the head computes training log-probs at temperature 1.0 by contract,
+  # so a rollout temperature != 1 would bias the importance ratio — validate_recipe refuses
+  # any other value. Constant also means length/entropy trends are attributable to learning.
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:             importance_sampling
+  loss_mode:           token
+  dynamic_sampling:    true          # oversample, keep live (mixed-reward) groups first
+  oversample_factor:   2.0
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    true
+  # NO eps_clip / eps_clip_high, so the driver clips at its default 0.2/0.2 (ppo 0.8/1.2); the
+  # reported results came from this driver at that default. The recipe was first tuned with
+  # unclipped importance_sampling, which this driver cannot reproduce. Setting the clip keys
+  # changes the objective, so a different range is a NEW experiment.
+
+reward:
+  # `ifeval` -> scoring/ifeval.py (verifiable constraint checks); `code` is the sandbox
+  # scorer. No sandbox and no subprocess here: the checks are pure python and run in
+  # microseconds, so the ray fan-out the code arms need would be pure overhead. On the code
+  # runs reward was 60-78% of step time; here it is ~0.7%.
+  kind:                    ifeval
+  distributed:             false
+  num_workers:             64
+  # OFF: length shaping is the confound under test. This recipe's gain arrives with a 5x
+  # response-length collapse, so a length penalty would make the cause unattributable.
+  overlong_penalty_factor: 0.0
+
+optimizer:
+  # 6e-5 CONSTANT, tuned at LoRA scale 2.0, which is what the service's alpha 32 gives at r16.
+  # Two independent drivers on this lr tracked each other to a mean 1.5 pts on IFBench.
+  lr:              6.0e-5
+  min_lr:          6.0e-5
+  lr_decay_iters:  0
+  lr_warmup_iters: 15
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+training:
+  save_interval: 10        # eval-aligned, so a scored checkpoint is always retained
+
+logging:
+  eval_interval:             10
+  n_samples_per_eval_prompt: 2
+  eval_temperature:          1.0
+  # 541 = NO TRUNCATION. The three sets are ifbench 300 / ifeval 541 / indist 256, so every
+  # row of each is scored (n = 600 / 1082 / 512 at 2 samples). 300 here would silently
+  # truncate ifeval and make the number incomparable to a full-set one.
+  eval_max_prompts:          541
+  eval_datasets:
+    ifbench_test:  /tmp/ifbench_test.jsonl
+    ifeval:        /tmp/ifeval.jsonl
+    if_val_indist: /tmp/if_val_indist.jsonl
+  wandb_project:  crusoe-post-training-cookbook
+  group:          qwen3.8-27b_ifbench
+
+# `--mode debug_minimal` overlays these onto rollout/logging for a plumbing check
+debug:
+  rollout_batch_size:   4
+  n_samples_per_prompt: 2
+  max_response_len:     256
+  num_rollout:          3
+  n_samples_per_eval_prompt: 1

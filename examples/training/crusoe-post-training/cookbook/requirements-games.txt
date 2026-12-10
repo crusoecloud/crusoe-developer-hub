@@ -1,0 +1,6 @@
+# The game recipes (guess_number, TicTacToe) run an upstream environment trainer, pinned here
+# with the game library at the versions those recipes were tuned with. Not a dependency or an
+# extra of this package: the trainer caps transformers below what the other recipes lock.
+#   uv pip install -r requirements-games.txt
+tinker-cookbook[multiplayer-rl]==0.5.5
+textarena==0.7.4

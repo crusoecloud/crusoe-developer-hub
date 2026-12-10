@@ -1,0 +1,125 @@
+# ─── Qwen3.5-9B × APPS+TACO — parity clone of the 4B reference recipe: hyperparameters are the 4B e01 values, untuned for 9B; both SKUs of the parity comparison run this same file ─────────────────────────────
+# Its purpose is narrower than the other recipes here: it is a REFERENCE, not a capability
+# run. 21 steps is nowhere near convergence and deliberately so: a healthy run of this exact
+# configuration reproduces known numbers, which makes it the quickest check that a setup
+# trains the way it should.
+
+paths:
+  model_name:     qwen3.5-9b_apps-taco_e01
+  data:           /tmp/apps_taco_train.jsonl
+  output_dir:     /tmp/qwen3.5-9b_apps-taco_e01
+
+data:
+  shuffle: true
+  chat_template_kwargs:
+    enable_thinking: false          # no explicit renderer; thinking off is the measured shape
+
+service:
+  backend:     crusoe
+  base_model:  Qwen/Qwen3.5-9B
+
+lora:
+  # 128, and the HEAD MUST BE LAUNCHED TO MATCH. The sampler sizes its LoRA pool at launch, so a
+  # head started at a lower cap trains this adapter fine and then refuses it at
+  # /load_lora_adapter with a 400 that names the RANK — which reads as a config error in the
+  # client rather than a mismatch in the service. See the sample spec.
+  rank: 128
+
+rollout:
+  num_rollout:          21          # = 20 trained steps; the first is the one-step-off warmup
+  batch_size:           16
+  n_samples_per_prompt: 8           # 16 x 8 = 128 datums/step
+  max_response_len:     1024
+  max_prompt_len:       2048
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:              importance_sampling
+  loss_mode:            token       # per-token ratio, NOT gspo: this recipe's reference
+                                    # numbers were measured under the per-token objective
+  eps_clip:             0.2
+  eps_clip_high:        0.28
+  dynamic_sampling:     false
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:     true
+  kl_loss_coef:         0.0
+
+optimizer:
+  # train_attn adapts all 32 layers (full and linear attention). 9.6e-5, tuned when it reached the 8
+  # full-attention layers only, drifts ~14x further over a run and loses HumanEval; half matches the old drift.
+  lr:              4.8e-5
+  # DECLARED, not chosen: these equal the driver's own resolution, so the schedule is
+  # unchanged. `Schedules.__init__` resolves min_lr = 0.1*lr and decay_iters = num_rollout,
+  # and `lr()` calls cosine_lr unconditionally — there is no constant-LR branch. Leaving
+  # them out is how a card came to claim "1.2e-5 constant" for a run that decayed.
+  min_lr:          4.8e-06
+  lr_decay_iters:  21
+  lr_warmup_iters: 0
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+reward:
+  # 10, matching every other shipped recipe and the driver default. A lower N is LENIENCY,
+  # not a limit: `scoring/reward.py` scores `passed / len(results)` over an md5-SEEDED SAMPLE of N
+  # cases. The sample is seeded by the problem's content, so every sample of one GRPO group
+  # grades on the SAME subset and the group's std stays meaningful. A low N does not bias toward
+  # easy cases, but it coarsens reward to five values, weakening the GRPO signal itself.
+  max_test_cases:   10
+  num_workers:      16
+  nproc:            16
+  cpu_timeout_sec:  3
+  wall_timeout_sec: 3
+  mem_mb:           256
+  distributed:      false
+  overlong_penalty_factor: 0.0
+
+training:
+  save_interval: 0
+
+logging:
+  # 64 EXPLICITLY, which is what the splits hold (64 prompts x 2 samples = n=128 per band).
+  # It equals the driver's default, so today it changes nothing — that is precisely why it is
+  # written down. An eval whose size depends on a default happening to match the split size
+  # truncates silently the moment either moves, and it truncates BIASEDLY, because
+  # `iter_rows(..., shuffle=False)` keeps the first rows rather than a sample.
+  # WITHOUT THIS BLOCK THE RECIPE EVALUATES NOTHING. `Evaluator` reads
+  # `logging.eval_datasets` and defaults it to `{}`, so an absent block means the eval loop
+  # runs zero times and emits no metric while the run still looks complete. `eval_interval` alone is not enough; it only
+  # says how OFTEN to evaluate, not WHAT.
+  eval_datasets:
+    code_val_easy: /tmp/apps_taco_val_easy.jsonl
+    code_val_mid:  /tmp/apps_taco_val_mid.jsonl
+    code_val_hard: /tmp/apps_taco_val_hard.jsonl
+    humaneval:     /tmp/humaneval.jsonl
+  eval_max_prompts: 64
+  # Stated, not inherited. The driver defaults to exactly these two values, so writing them
+  # changes nothing today — and that is the point: pass@1 is a function of how many samples
+  # per prompt at which temperature, and a recipe whose eval numbers depend on a default
+  # cannot be compared with one that sets it.
+  n_samples_per_eval_prompt: 2
+  eval_temperature:          0.5
+  # Exactly two evals, at step 0 and step 20. The step-0 eval is the run's own baseline and
+  # the deltas are measured against it, not against a stored number — which is what makes a
+  # first-to-last delta impossible to cherry-pick out of a longer series.
+  eval_interval: 20
+
+# ── rollout pipeline depth ────────────────────────────────────────────────────
+# How many rollouts the driver keeps in flight. 1 is the classic one-step-off loop: generate
+# batch t while training on t-1. Higher values overlap more, at the cost of training on a
+# policy N steps stale.
+#
+# THE VALUE HERE IS MEASURED, AND IT IS NOT THE SAME ON EVERY MODEL, because depth only helps
+# a sampler that is STARVING. Warm-mean step_s on apps/taco:
+#   4B   depth 1: 17.98 s   depth 2: 7.64 s   depth 3: 7.28 s   depth 4: 12.76 s
+#   Depth 2 is the knee. Depth 3 buys 4.7% more for twice the staleness; depth 4 REGRESSES --
+#   step_train_s rises 3.5 -> 10.8 s as the prescore threads contend with the training thread.
+#   This sampler is starved (KV cache ~1% used, 44% of decode steps below 64 concurrent), so
+#   overlapping batches fills it rather than contending for it.
+async_config:
+  max_steps_off_policy: 2

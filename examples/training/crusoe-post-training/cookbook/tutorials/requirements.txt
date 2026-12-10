@@ -1,0 +1,25 @@
+# Everything notebooks 01-04 need, pinned to the versions the recorded runs used.
+# Verified on Python 3.12 and 3.13. Run from this directory:
+#
+#   python3 -m venv .venv
+#   . .venv/bin/activate
+#   pip install -r requirements.txt
+#   python -m ipykernel install --user --name crusoe-post-training --display-name "Crusoe Managed Post-Training"
+#
+# Then pick the "Crusoe Managed Post-Training" kernel in Jupyter or VS Code.
+#
+# Pins are deliberate: an unpinned `transformers` can change tokenisation and an unpinned
+# `datasets` can change what prepare_data.py builds, either of which moves a score silently.
+
+# Crusoe's SDK.
+crusoe-post-training==0.1.0rc2
+
+transformers==5.5.4
+numpy==2.5.2
+matplotlib==3.11.2
+datasets==5.0.1
+jinja2==3.1.6
+
+# Jupyter itself. ipywidgets is what stops tqdm warning about IProgress on every import.
+ipykernel==7.3.0
+ipywidgets==8.1.9

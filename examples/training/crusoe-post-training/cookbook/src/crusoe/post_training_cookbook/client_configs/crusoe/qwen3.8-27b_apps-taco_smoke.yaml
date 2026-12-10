@@ -1,0 +1,89 @@
+# ─── Qwen3.8-27B × APPS+TACO — SMOKE (3 steps) ─────────────────────────────────────
+# Same recipe as qwen3.8-27b_apps-taco_e01.yaml shrunk to prove the plumbing: head
+# reachable, adapter created, sampler export + hot-load, one forward_backward + optim_step
+# per step, rewards scored, metrics logged. It asserts nothing about reward.
+# Needs the same service as the full recipe (the head + a sampler); see README.
+
+paths:
+  model_name:     qwen3.8-27b_apps-taco_smoke
+  data:           /tmp/apps_taco_train.jsonl
+  output_dir:     /tmp/qwen3.8-27b_apps-taco_smoke
+
+data:
+  shuffle: true
+  chat_template_kwargs:
+    enable_thinking: false
+
+service:
+  backend:     crusoe
+  base_model:  Qwen/Qwen3.8-27B
+  # Kept at the e01 value on purpose: the MLP leaves are the ones that must survive export and
+  # hot-load on this GDN hybrid, so a smoke with train_mlp false would not smoke the path the
+  # pairing exists for.
+  train_mlp:   true
+
+lora:
+  rank: 16
+
+rollout:
+  num_rollout:          3
+  batch_size:           4
+  n_samples_per_prompt: 4
+  max_response_len:     1024        # >= the overlong soft window, so shaping does not zero every score
+  max_prompt_len:       2048
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:             importance_sampling
+  loss_mode:           null
+  eps_clip:            0.2
+  eps_clip_high:       0.28
+  dynamic_sampling:    false
+  oversample_factor:   1.0
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    true
+  kl_loss_coef:        0.0                   # smoke: no KL; e01 turns it on (client-side low_var_kl)
+  kl_loss_type:        low_var_kl
+
+optimizer:
+  lr:              2.0e-5
+  # DECLARED, not chosen: these equal the driver's own resolution, so the schedule is
+  # unchanged. `Schedules.__init__` resolves min_lr = 0.1*lr and decay_iters = num_rollout,
+  # and `lr()` calls cosine_lr unconditionally — there is no constant-LR branch. Leaving
+  # them out is how a card came to claim "1.2e-5 constant" for a run that decayed.
+  min_lr:          2e-06
+  lr_decay_iters:  3
+  lr_warmup_iters: 0
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+reward:
+  max_test_cases:   4
+  num_workers:      16
+  nproc:            16
+  cpu_timeout_sec:  3
+  wall_timeout_sec: 3
+  mem_mb:           256
+  distributed:      false
+  overlong_penalty_factor: 0.0
+
+training:
+  save_interval: 0
+
+logging:
+  eval_interval:  0                  # no eval in the smoke
+  # wandb_project: <your wandb project>
+  # group:         qwen3.8-27b_apps-taco-smoke
+  backend:        console
+
+debug:
+  rollout_batch_size:   2
+  n_samples_per_prompt: 2
+  max_response_len:     256
+  num_rollout:          2

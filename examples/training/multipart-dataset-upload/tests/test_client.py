@@ -56,6 +56,39 @@ def test_list_part_ids_returns_id_set_on_200():
         client.close()
 
 
+def test_list_part_ids_follows_every_page():
+    # Pages are keyed on the cursor the previous page's last_id supplies.
+    pages = {
+        None: {"data": [{"id": "p0"}, {"id": "p1"}], "has_more": True, "last_id": "p1"},
+        "p1": {"data": [{"id": "p2"}], "has_more": False, "last_id": "p2"},
+    }
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        after = request.url.params.get("after")
+        seen.append(after)
+        return httpx.Response(200, json=pages[after])
+
+    client = _client(handler)
+    try:
+        assert client.list_part_ids("up1") == {"p0", "p1", "p2"}
+        assert seen == [None, "p1"]
+    finally:
+        client.close()
+
+
+def test_list_part_ids_refuses_a_page_that_does_not_advance():
+    # A server that reports more pages but ignores the cursor would loop forever; the
+    # client raises instead of treating the unseen parts as missing.
+    page = {"data": [{"id": "p0"}], "has_more": True, "last_id": "p0"}
+    client = _client(lambda _request: httpx.Response(200, json=page))
+    try:
+        with pytest.raises(RuntimeError):
+            client.list_part_ids("up1")
+    finally:
+        client.close()
+
+
 def test_list_part_ids_returns_none_on_404():
     # 404 here means the whole session is gone, distinct from an empty part set.
     client = _client(lambda _request: httpx.Response(404))

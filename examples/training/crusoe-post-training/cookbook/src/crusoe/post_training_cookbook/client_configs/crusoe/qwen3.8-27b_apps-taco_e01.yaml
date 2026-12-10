@@ -1,0 +1,180 @@
+# ─── Qwen3.8-27B × APPS+TACO — experiment 01 (GRPO, clipped IS, LoRA r16, 145 steps) ────
+#
+# This file is the CLIENT recipe: everything in it is read by crusoe.post_training_cookbook (the
+# driver) and nothing else. Where the model runs — GPUs, parallelism, trainer backend,
+# sampler engine — is the SERVICE's business and lives in the model spec the service was
+# brought up with. A key the driver does not read is refused at load, not carried along.
+#
+# EVERY VALUE BELOW IS THE TUNED ONE: this recipe was run with nothing overridden but paths.
+#
+# Run:  export CRUSOE_API_KEY=<your key>
+#       python -m crusoe.post_training_cookbook.training --config <this file> \
+#           --set paths.data=... --set paths.output_dir=...
+
+paths:
+  model_name:     qwen3.8-27b_apps-taco_e01    # run name (wandb experiment, output subdir)
+  # `python -m crusoe.post_training_cookbook.datasets apps` output — the v2 split (easy+mid+hard
+  # train, zero-test and ungradable rows dropped), 19,040 train problems.
+  data:           /tmp/apps_taco_train.jsonl
+  output_dir:     /tmp/qwen3.8-27b_apps-taco_e01
+
+data:
+  shuffle: true
+  chat_template_kwargs:
+    enable_thinking: false
+  # UNSET = uniform. The corpus is easy 11,441 / mid 9,998 / hard 6,225, so uniform spends 41%
+  # of every batch on the band that saturates first — but no arm of this pairing has measured a
+  # weighted alternative, so shipping one would be a guess dressed as a default. THIS KEY TAKES
+  # MULTIPLIERS, NOT PROPORTIONS: `data.iter_rows` keeps a row with probability `w / max(w)`.
+  # difficulty_weights: {easy: 0.25, mid: 1.0, hard: 1.5}   # example only — units are multipliers
+
+# ─── which service, which base ─────────────────────────────────────────────────
+service:
+  backend:     crusoe                 # the Crusoe Managed Post-Training service (the only backend)
+  # base_url:  https://api.intelligence.crusoecloud.com   # the default; or export CRUSOE_BASE_URL
+  base_model:  Qwen/Qwen3.8-27B        # must be in the service's training_client_base_models
+  # This base is a DENSE gated-DeltaNet hybrid — 64 layers = 48 linear-attention + 16 full-attention.
+  # train_attn (on by default) puts LoRA on the attention of all 64: q/k/v/o on the full-attention
+  # layers and in_proj/out_proj on the linear-attention ones. train_mlp adds the dense MLP of all 64.
+  # These values (r16, lr 2e-5, MLP on) are the ones measured on this model; the linear-attention
+  # adapters on top of them are not yet measured at this setting.
+  train_attn:  true
+  train_mlp:   true
+  # api_key_env: CRUSOE_API_KEY_BENCH      # only when CRUSOE_API_KEY is not the key to use
+
+lora:
+  # 16, and deliberately far under the head's row cap of 128 (sample.hardware.max_lora_rank).
+  # `test_every_shipped_recipe_is_a_valid_client_side_recipe` asks `rank <= cap`, because rank
+  # is a property of the PAIRING and the cap of the BASE MODEL. r16 is what this pairing has
+  # been measured at; other ranks are untested here.
+  rank: 16
+  # α is SERVER-side: the wire LoraConfig carries no alpha, and the service fixes it at 32. The
+  # update size follows alpha x lr, not alpha/rank x lr (measured on Qwen3.6-35B-A3B), so keep lr
+  # when changing rank -- on this model that is the expectation, not yet a measurement.
+  # train_unembed stays off (the client default); set it under service to change it.
+
+rollout:
+  # 145, not the siblings' 200. An earlier run of this pairing configured 200 and spent its last 50
+  # steps sampling 560×4096 tokens at datums=0 after a collapse; 145 covers the measured peak
+  # (step 80-100) with margin and stops before the budget is spent on nothing.
+  num_rollout:          145
+  batch_size:           28
+  n_samples_per_prompt: 10
+  # 4096, and comfortable on this model: runs of this recipe measured frac_truncated at a median
+  # of 3.2% (p90 11.4%, max 16.3%) against the 25% that is the last of the four thresholds a
+  # collapse crosses. Watch reward/frac_truncated — if it climbs, the cap is eating signal.
+  max_response_len:     4096
+  max_prompt_len:       2048
+  # 1.0 and constant: the head computes training log-probs at temperature 1.0 by contract
+  # (the loss allowlist refuses `temperature`), so a rollout temperature != 1 would bias
+  # the importance ratio — validate_recipe refuses any other value.
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:             importance_sampling   # the clipped surrogate; sent to the head as loss_fn ppo
+  # NULL, NOT `gspo`, AND THIS IS THE DIFFERENCE THAT MATTERS ON THIS PAIRING. Null sends no
+  # `sequence_ratio`, so the ratio is per-token. Every measured arm here ran token-level; the
+  # sequence-level variant has never been run on this model, and the sibling recipes' `gspo`
+  # belongs to those pairings, not a default to inherit.
+  loss_mode:           null
+  # THE CLIP KEYS ARE LOAD-BEARING, and they are the finding this recipe exists to carry.
+  # Unclipped (no clip key sent, by branch drivers; this driver raises on a null clip key), lr
+  # 2.0e-5 at r16 collapsed in THREE of three replicates, at
+  # three different steps (105 / 112 / 127): `kl:mean` past 0.08, then `is/seq_log_ratio:mean`
+  # degrading ~60×, then reward, and only THEN length. Truncation is the LAST symptom, not the
+  # cause, so a length cap does not fix it. With 0.2/0.28 the same recipe ran 145 steps and its
+  # one excursion RECOVERED — kl peaked at 0.091 against 8.2 / 179 / 253 unclipped, and
+  # datums=0 never occurred. Two unclipped replicates' logs survive and show no clip_frac; the
+  # third's do not. Do not drop these to match a sibling: absent keys clip at 0.2/0.2. Watch
+  # `is/clip_fraction:mean` (scored positions where the clip binds), not the service's
+  # `ppo_clipped_fraction:mean`, which averages over every position, prompt included.
+  eps_clip:            0.2                   # -> loss_fn_config.clip_low_threshold = 0.8
+  eps_clip_high:       0.28                  # -> loss_fn_config.clip_high_threshold = 1.28
+  dynamic_sampling:    true                  # oversample, keep live groups first
+  oversample_factor:   2.0
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    false                 # seq-mean-token-mean; true = token-mean. Both via advantage prescale
+  # KL-to-reference runs CLIENT-side (the head has no KL stage): the base policy scores each
+  # datum via compute_logprobs and low_var_kl is folded into the advantages — see
+  # grpo.kl_shape_advantages. 0.001 is the value every arm of this pairing ran at.
+  # A NOTE ON WHAT THIS COSTS, because it is the largest single term in the step and it is
+  # easy to try to "fix": the reference forward goes to the SAMPLER, so it competes with
+  # generation on the same sampler. Requesting it in the BACKGROUND rather than serially
+  # has been measured as a regression on three models — Qwen3.6-35B-A3B (+41.5 s vs +26.0 s
+  # serial), GLM-4.5-Air (66.5 -> 70.0 s) and this one (92.7 s of a 212.6 s step on 2 nodes).
+  # The driver therefore requests it serially, and that is not an oversight to optimise away
+  # without measuring.
+  kl_loss_coef:        0.001
+  kl_loss_type:        low_var_kl
+
+optimizer:
+  # 2.0e-5, an order of magnitude above the siblings' 2.0e-6, and the reason this pairing has
+  # a result at all: at 2.0e-6 the mid band moved +1.8 pp over 120 steps, which reads as "the
+  # recipe does not work on this model". It was the learning rate. This value is UNSTABLE
+  # without the clip keys above (3 of 3 replicates collapsed) and stable with them.
+  lr:              2.0e-5
+  min_lr:          2.0e-6
+  lr_decay_iters:  800
+  lr_warmup_iters: 15
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+reward:
+  # 10 / 3 / 3 is the UNIFORM grading standard the apps-taco dataset card declares, not a
+  # per-pairing choice: `scoring/reward.py` scores `passed / len(results)` over the FIRST N
+  # cases and these corpora order example cases before edge cases, so a lower N silently
+  # grades easier. Changing any of the three makes this card's numbers incomparable to every
+  # other pairing's.
+  max_test_cases:   10
+  cpu_timeout_sec:  3
+  wall_timeout_sec: 3
+  # 96, not the siblings' 128: the pods this pairing ran on have a 48-CPU cgroup quota per
+  # sandbox shard, and reward overlaps generation, so a wider pool buys nothing on the
+  # critical path and oversubscribes the box. nproc is the per-shard fan-out.
+  num_workers:      96
+  nproc:            64
+  mem_mb:           256
+  distributed:      false     # true = ray fan-out across the cluster's CPUs (needs the `ray` extra)
+  # Truncated sample -> score 0; beyond 80% of max_response_len a linear penalty ramps to
+  # -factor. Without it rambling samples keep partial credit and length drifts up.
+  overlong_penalty_factor: 0.5
+
+training:
+  # 20, AND IT MUST EQUAL logging.eval_interval. Runs 001 and 002 of this pairing saved at 50
+  # and 60 against evals at 20, so both landed their saves off the peak and neither left a
+  # usable artifact — 001's best checkpoint is 20 steps pre-peak, 002's straddle it. On a
+  # pairing that is non-monotone, a save that does not coincide with an eval is a save of a
+  # model nobody measured.
+  save_interval: 20
+
+logging:
+  eval_interval:             20
+  n_samples_per_eval_prompt: 2
+  eval_temperature:          0.5
+  # 256, not the driver's default of 64. The validation splits are 2,094 rows and the loader
+  # keeps the FIRST rows rather than sampling, so a small budget truncates the split biasedly
+  # rather than noisily. Every band this card reports was measured at 256.
+  eval_max_prompts:          256
+  eval_datasets:
+    code_val_easy: /tmp/apps_taco_val_easy.jsonl
+    code_val_mid:  /tmp/apps_taco_val_mid.jsonl
+    code_val_hard: /tmp/apps_taco_val_hard.jsonl
+    humaneval:     /tmp/humaneval.jsonl
+  # W&B is OFF unless `wandb_project` is set — tracking.resolve_backends turns it on by the
+  # key's mere presence. So it ships commented out: the value that used to sit in the sibling
+  # recipes was OUR project, which a customer can neither write to nor learn from.
+  # wandb_project: <your wandb project>
+  # group:         qwen3.8-27b_apps-taco
+# `--mode debug_minimal` overlays these onto rollout/logging for a plumbing check
+debug:
+  rollout_batch_size:   4
+  n_samples_per_prompt: 2
+  max_response_len:     256
+  num_rollout:          3
+  n_samples_per_eval_prompt: 1

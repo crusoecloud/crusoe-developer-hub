@@ -1,0 +1,160 @@
+# ─── Qwen3.5-9B-Base × GSM8K — experiment 01 (GRPO, LoRA r32, 10 steps) ──────────────
+#
+# This file is the CLIENT recipe: everything in it is read by crusoe.post_training_cookbook (the
+# driver) and nothing else. Where the model runs — GPUs, parallelism, trainer backend,
+# sampler engine — is the SERVICE's business and lives in the model spec the service was
+# brought up with. A key the driver does not read is refused at load, not carried along.
+#
+# A BASE CHECKPOINT, PROMPTED AS ONE. `data.prompt_style: completion` is the load-bearing
+# choice here and it is MEASURED, not stylistic. The base repo ships the same chat_template
+# as its instruct sibling (byte-identical — it is a tokenizer artifact), so
+# `apply_chat_template` silently works and prompts the model in a format it was never
+# trained to END: this repo sets eos_token to <|endoftext|> where the instruct sibling sets
+# <|im_end|>. Measured on 40 held-out problems:
+#
+#     chat template, no examples        reward .875   no_answer  5%
+#     chat template, one example        reward .900   no_answer  0%
+#     completion, no examples           reward .325   no_answer 40%   truncated 55%
+#     completion, ONE example (this)    reward .750   no_answer  2%   truncated 12%
+#
+# The chat-template arms score higher and teach nothing — at .875 the reward has almost no
+# room, and most GRPO groups come out uniform. The 0-shot completion arm is not a harder
+# task, it is a truncation artifact. One example, completion style, is the regime where the
+# reward has something to teach and the number means what it says.
+#
+# BUILD THE DATA FIRST:
+#   python -m crusoe.post_training_cookbook.datasets gsm8k --outdir /tmp/gsm8k
+#   python -m crusoe.post_training_cookbook.datasets gsm8k --outdir /tmp/gsm8k --check
+#
+# Run:  export CRUSOE_API_KEY=<your key>
+#       python -m crusoe.post_training_cookbook.training \
+#           --config qwen3.5-9b-base_gsm8k_e01        # or a path to a copy
+#       # base_model must match the name the service gives the model; a mismatch is
+#       # refused with a 400 naming both strings.
+
+paths:
+  model_name:     qwen3.5-9b-base_gsm8k_e01
+  data:           /tmp/gsm8k/gsm8k_train.jsonl
+  val_data:       /tmp/gsm8k/gsm8k_val_indist.jsonl
+  output_dir:     /tmp/qwen3.5-9b-base_gsm8k_e01
+
+data:
+  shuffle: true
+  # See the header. `completion` renders the row's user turn through completion_template
+  # instead of the chat template, and the template's own turn opener becomes the stop
+  # sequence — without it a base model runs on into a next turn it invented, and the grader
+  # reads the answer to a question the model made up.
+  prompt_style: completion
+  completion_template: "User: {content}\n\nAssistant:"
+  # ONE example, and it is deliberately NOT a maths problem. It teaches the SHAPE of an
+  # answer — show the work, end with a boxed number — without demonstrating arithmetic, so
+  # what the reward teaches is the arithmetic rather than the format. A maths exemplar
+  # measured .825 against this one's .750: it does part of the job the reward should do.
+  prompt_prefix: |
+    User: How many wheels are there on three bicycles and one tricycle? Reason step by step, then give the final number, with no units, inside \boxed{}.
+
+    Assistant: Each bicycle has 2 wheels, so three have 3 x 2 = 6. A tricycle has 3. Together that is 6 + 3 = 9. \boxed{9}
+
+# ─── which service, which base ─────────────────────────────────────────────────
+service:
+  backend:     crusoe
+  base_model:  Qwen/Qwen3.5-9B-Base
+  # NO train_mlp, and its absence is the value rather than an omission: this lane is
+  # ATTENTION ONLY, like every other shipped recipe here. The driver defaults train_mlp to
+  # false, so saying nothing is saying attention-only.
+  #
+  # WHAT THAT COSTS ON THIS MODEL, stated because it is larger than usual: 24 of the 32
+  # layers are gated-DeltaNet, which has no standard attention block, so the adapter reaches
+  # 8 layers of 32. This checkpoint is dense,
+  # so its MLPs WOULD be servable — turning them on is a coverage experiment with its own
+  # record, not a default.
+
+lora:
+  # 32. Under the spec's cap of 128, and the value the measurement above was taken at.
+  rank: 32
+
+rollout:
+  # TEN. This is a short, legible run by design: the point of this pairing is a visible
+  # learning curve on a cheap task, not a converged model. Past ~10 steps the reward is close
+  # enough to saturated that further steps mostly add dead groups.
+  num_rollout:          10
+  batch_size:           16          # 16 x 8 = 128 sequences/step
+  n_samples_per_prompt: 8
+  # 256. Measured: at this cap and this prompt, 12% of rollouts truncate and 2% emit no
+  # answer at all. That is not free — some of the early gain is the policy learning to finish
+  # inside the budget — and `train/reward/frac_truncated` is the metric that keeps it honest.
+  # Raising it to 512 removes the artifact and also removes part of the visible curve; the
+  # choice here is the smaller, faster run, stated rather than hidden.
+  max_response_len:     256
+  # 1024: the longest prompt in the corpus is 248 tokens and the one-shot prefix adds ~90.
+  max_prompt_len:       1024
+  # 1.0 and constant: the head computes training log-probs at temperature 1.0 by contract,
+  # so any other rollout temperature biases the importance ratio — validate_recipe refuses it.
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:             importance_sampling
+  loss_mode:           token
+  # OFF, unlike the code recipes. Over ten steps on a task with a binary reward, oversampling
+  # to fill the batch with live groups changes what the reward curve MEANS: the mean would be
+  # taken over deliberately-selected hard prompts and could not be read as "how often is the
+  # model right". This recipe reports the honest batch mean and accepts the dead groups.
+  dynamic_sampling:    false
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    true
+  # No eps_clip, so the driver clips at its default 0.2/0.2 (ppo 0.8/1.2), as on the IFBench lane.
+  # The run this recipe was tuned on (0.825 -> 0.900) was the tutorial notebook, which sends
+  # importance_sampling unclipped; which driver ran the alpha-32 checks below is not recorded.
+
+reward:
+  kind:                    gsm8k
+  distributed:             false
+  num_workers:             64
+  # OFF: this reward has no partial credit to protect, and at a 256 cap a length penalty
+  # would mostly punish the model for reasoning.
+  overlong_penalty_factor: 0.0
+
+optimizer:
+  # 4e-5 constant. Large for RL, and appropriate here: rank 32 over 10 steps needs to move.
+  # LORA ALPHA 32. The service applies LoRA alpha 32 at every rank; at r32 the scale is 1.0 where
+  # this lr was tuned at 2.0. Kept anyway, on measurement: on the service, 10 steps, 4.0e-5 took gsm8k_test
+  # 0.860 -> 0.900 and 8.0e-5 took it 0.800 -> 0.910 -- the same endpoint within noise (s.e. ~0.02), matching
+  # the run it was tuned on (0.825 -> 0.900). On a task this saturated, 10 steps cannot tell x2 from x1.
+  lr:              4.0e-5
+  min_lr:          4.0e-5
+  lr_decay_iters:  0
+  lr_warmup_iters: 2
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+training:
+  save_interval: 5
+
+logging:
+  eval_interval:             5
+  n_samples_per_eval_prompt: 1
+  # 1.0, matching the rollout: this pairing's headline is the CHANGE in reward, and an eval
+  # at a different temperature measures a different policy from the one being trained.
+  eval_temperature:          1.0
+  # 200 of the 1,319 test rows. The full split at one sample is ~1,400 generations per
+  # window, which on a 10-step run costs more than the training does.
+  eval_max_prompts:          200
+  eval_datasets:
+    gsm8k_test:       /tmp/gsm8k/gsm8k_test.jsonl
+    gsm8k_val_indist: /tmp/gsm8k/gsm8k_val_indist.jsonl
+  # W&B is OFF unless `wandb_project` is set. Uncomment with your own project.
+  # wandb_project: <your wandb project>
+  # group:         qwen3.5-9b-base_gsm8k
+
+debug:
+  rollout_batch_size:   4
+  n_samples_per_prompt: 4
+  max_response_len:     256
+  num_rollout:          3
+  n_samples_per_eval_prompt: 1

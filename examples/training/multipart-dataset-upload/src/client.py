@@ -77,12 +77,30 @@ class UploadsClient:
         return resp.json()
 
     def list_part_ids(self, upload_id: str) -> set[str] | None:
-        """Part ids the server holds, or None if the session no longer exists (404)."""
-        resp = self._http.get(f"/uploads/{upload_id}/parts")
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return {p["id"] for p in resp.json().get("data", [])}
+        """Part ids the server holds, or None if the session no longer exists (404).
+
+        The listing pages like the other list endpoints (`has_more`, `last_id`), and a big
+        file at a small part size has thousands of parts, so every page is read: a part on
+        a later page must not look like one the server lost and get uploaded again."""
+        ids: set[str] = set()
+        params: dict[str, str] = {}
+        while True:
+            resp = self._http.get(f"/uploads/{upload_id}/parts", params=params)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            page = resp.json()
+            data = page.get("data", [])
+            ids.update(p["id"] for p in data)
+            if not page.get("has_more"):
+                return ids
+            last = page.get("last_id") or (data[-1]["id"] if data else None)
+            if not last or params.get("after") == last:
+                raise RuntimeError(
+                    f"upload {upload_id}: the part listing has more pages, but the endpoint "
+                    f"did not advance past part {last!r}"
+                )
+            params = {"after": last}
 
     def list_uploads(self, limit: int = 1) -> dict:
         """List the project's uploads. A cheap authenticated read, used as a startup preflight."""

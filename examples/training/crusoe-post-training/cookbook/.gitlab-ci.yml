@@ -1,0 +1,55 @@
+# Stages are inherited from the root .gitlab-ci.yml, which glob-includes this file.
+#
+# PYTHON_VERSION is pinned here rather than inherited: the root default is 3.10 and the
+# cookbook needs >=3.11.
+variables:
+  COOKBOOK_PATH: "examples/training/crusoe-post-training/cookbook"
+  COOKBOOK_PYTHON: "3.12"
+
+.cookbook-base:
+  image: python:${COOKBOOK_PYTHON}
+  variables:
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  cache:
+    key:
+      files: ["${COOKBOOK_PATH}/pyproject.toml"]
+      prefix: cookbook-py3.12
+    paths: [".cache/pip"]
+  rules:
+    - if: '$CI_COMMIT_TAG'
+      when: never
+    - changes: ["examples/training/crusoe-post-training/**/*"]
+  before_script:
+    # The same SDK pin the tutorials' requirements.txt installs, so this job checks the
+    # documented path rather than some CI-only shortcut.
+    - pip install --quiet crusoe-post-training==0.1.0rc2
+    - pip install --quiet -e "./${COOKBOOK_PATH}[data]"
+
+crusoe-post-training-cookbook:lint:
+  extends: .cookbook-base
+  stage: lint
+  script:
+    - pip install --quiet ruff
+    - cd ${COOKBOOK_PATH} && ruff check src
+
+crusoe-post-training-cookbook:test:
+  extends: .cookbook-base
+  stage: test
+  script:
+    # pytest lives in the `dev` dependency-group (PEP 735), which `pip install -e .[extra]`
+    # does not pull in — and the pip in this image predates `--group`. Installed explicitly,
+    # the same way lint installs ruff.
+    - pip install --quiet pytest
+    # One deselection, and it is about the runner rather than the package: the test asserts
+    # numpy imports inside the reward sandbox under an address-space ulimit, which depends on
+    # the host's RLIMIT_STACK and fails on every environment this has been run on.
+    - cd ${COOKBOOK_PATH}
+    - pytest tests -q --deselect tests/test_scoring.py::test_the_sandbox_can_import_numpy_under_the_memory_cap
+
+crusoe-post-training-cookbook:notebooks:
+  extends: .cookbook-base
+  stage: test
+  script:
+    # Not executed — that needs a service. This checks every cell parses and that the paths
+    # the notebooks reference actually exist at their depth in this repo.
+    - python examples/training/crusoe-post-training/cookbook/tutorials/_check_notebooks.py

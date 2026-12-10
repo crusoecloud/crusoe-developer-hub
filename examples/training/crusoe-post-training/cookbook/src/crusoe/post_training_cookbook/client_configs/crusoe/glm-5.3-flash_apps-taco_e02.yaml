@@ -1,0 +1,159 @@
+# ─── GLM-5.3-Flash × APPS+TACO — experiment 02: e01 with dynamic-sampling refill (as miles), LoRA r16, 200 steps ───
+# Copied from the GLM-5.2-FP8 recipe (itself from Qwen3.6-35B-A3B's); the RL settings below were tuned on the 35B.
+# The model's chat template has no thinking-off switch (gate 1.9): prompts render in thinking mode.
+#
+# This file is the CLIENT recipe: everything in it is read by crusoe.post_training_cookbook (the
+# driver) and nothing else. Where the model runs — GPUs, parallelism, trainer backend,
+# sampler engine — is the SERVICE's business and lives in the model spec the service was
+# brought up with. A key the driver does not read is refused at load, not carried along.
+#
+# Run:  export CRUSOE_API_KEY=<your key>
+#       python -m crusoe.post_training_cookbook.training --config <this file> \
+#           --set paths.data=... --set paths.output_dir=...
+
+paths:
+  model_name:     glm-5.3-flash_apps-taco_e02    # run name (wandb experiment, output subdir)
+  # `python -m crusoe.post_training_cookbook.datasets apps` output: the v2 SPLIT (easy+mid+hard train,
+  # zero-test and ungradable rows dropped), 19,040 train problems, fingerprinted so `--check`
+  # can confirm the bytes.
+  data:           /tmp/apps_taco_train.jsonl
+  output_dir:     /tmp/glm-5.3-flash_apps-taco_e02
+
+data:
+  shuffle: true
+  # Shuffle order; repeated runs of this recipe set a different seed.
+  seed: 0
+  # UNSET = uniform, which is what this recipe ships.
+  #
+  # THIS KEY TAKES MULTIPLIERS, NOT PROPORTIONS. `data.iter_rows` keeps a row with probability
+  # `w / max(w)`, so only the RATIO matters. The example that used to sit here —
+  # {easy: 0.26, mid: 0.45, hard: 0.29} — was a set of proportions summing to 1.0, and
+  # uncommenting it would have kept hard at 0.29/0.45 = 64% against mid at 100%: DOWN-weighting
+  # the band this recipe exists to improve. The corpus is easy 11441 / mid 9998 / hard 6225, so
+  # uniform spends 41% of every batch on the band that saturates first.
+  # difficulty_weights: {easy: 0.25, mid: 1.0, hard: 1.5}   # example only — units are multipliers
+
+# ─── which service, which base ─────────────────────────────────────────────────
+service:
+  backend:     crusoe                 # the Crusoe Managed Post-Training service (the only backend)
+  # base_url:  https://api.intelligence.crusoecloud.com   # the default; or export CRUSOE_BASE_URL
+  base_model:  zai-org/GLM-5.3-Flash      # must be in the service's training_client_base_models
+  # Every LoRA surface, the SDK defaults: attention (KDA + MLA), dense + shared + routed-expert MLP (shared-outer), lm_head.
+  # The cookbook client trains attention only unless the recipe sets the other two.
+  train_attn:    true
+  train_mlp:     true
+  train_unembed: true
+  # api_key_env: CRUSOE_API_KEY_BENCH      # only when CRUSOE_API_KEY is not the key to use
+
+lora:
+  # 16, under the service's cap of 128 (sample.max_lora_rank), as the miles golden ran. Update size follows alpha x lr
+  # (alpha fixed at 32; measured on Qwen3.6-35B-A3B), so lr is unchanged when rank changes.
+  rank: 16
+
+rollout:
+  num_rollout:          200
+  batch_size:           28
+  n_samples_per_prompt: 10
+  # 4096, MEASURED: at 3072 ~12% of responses truncated and pre-shaping reward was lower
+  # (A/B, 8x10, 2 steps). Watch reward/frac_truncated — if it climbs, the cap
+  # is eating signal.
+  max_response_len:     4096
+  max_prompt_len:       2048
+  # 1.0 and constant: the head computes training log-probs at temperature 1.0 by contract
+  # (the loss allowlist refuses `temperature`), so a rollout temperature != 1 would bias
+  # the importance ratio — validate_recipe refuses any other value (and the old decay knobs).
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:             importance_sampling   # the clipped surrogate; sent to the head as loss_fn ppo
+  loss_mode:           gspo                  # sequence-level ratio (wire: loss_fn_config.sequence_ratio=1); `token` = per-token
+  eps_clip:            0.2                   # -> loss_fn_config.clip_low_threshold = 0.8
+  eps_clip_high:       0.28                  # -> loss_fn_config.clip_high_threshold = 1.28
+  dynamic_sampling:    true                  # oversample, keep live groups first
+  oversample_factor:   2.0
+  dynamic_sampling_refill: true              # resample until batch_size groups are live, as miles does (e01: padded)
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    false                 # seq-mean-token-mean (GSPO baseline); true = token-mean. Both via advantage prescale
+  # KL-to-reference runs CLIENT-side (the head has no KL stage): the base policy scores
+  # each datum via compute_logprobs and low_var_kl is folded into the advantages — see
+  # grpo.kl_shape_advantages. The reference requests leave as soon as a batch is scored, so
+  # most of their cost overlaps rollout. 0.001 with low_var_kl is the coefficient this recipe
+  # was tuned with. entropy_coef: none.
+  kl_loss_coef:        0.001
+  kl_loss_type:        low_var_kl
+
+optimizer:
+  # Tuned on Qwen3.6-35B-A3B at r128 (scale 0.25); at this recipe's r16 the scale is 2.0, as GLM-5.2's
+  # recipe and the miles golden (gate 2.5) ran it. Not re-tuned for GLM-5.3-Flash.
+  # LORA ALPHA 32. The service applies LoRA alpha 32 at every rank, so at r128 the adapter's
+  # scale is 0.25; this lr was 2.0e-6, tuned at alpha 256, and is now x8 so alpha x lr is unchanged.
+  # Measured on the service, 41 steps: 1.6e-5 learns +0.135 held-out (0.461 -> 0.596, inside the
+  # +0.138..+0.159 measured at scale 2.0); 2.0e-6 learned -0.02. Weight decay is per-step lr x wd,
+  # so at x8 it is also 8x stronger than when tuned -- a known difference, not yet varied.
+  lr:              1.6e-5
+  min_lr:          1.6e-6
+  lr_decay_iters:  800
+  lr_warmup_iters: 15
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+reward:
+  max_test_cases:   10
+  num_workers:      128
+  nproc:            64
+  cpu_timeout_sec:  3
+  wall_timeout_sec: 3
+  mem_mb:           256
+  distributed:      false     # true = ray fan-out across the cluster's CPUs (needs the `ray` extra)
+  # Truncated sample -> score 0; beyond 80% of max_response_len a linear penalty ramps to
+  # -factor. Without it rambling samples keep partial credit and length drifts up.
+  overlong_penalty_factor: 0.5
+
+training:
+  save_interval: 50
+
+logging:
+  eval_interval:             10
+  n_samples_per_eval_prompt: 2
+  eval_temperature:          0.5
+  eval_max_prompts:          64
+  eval_datasets:
+    code_val_easy: /tmp/apps_taco_val_easy.jsonl
+    code_val_mid:  /tmp/apps_taco_val_mid.jsonl
+    code_val_hard: /tmp/apps_taco_val_hard.jsonl
+    humaneval:     /tmp/humaneval.jsonl
+  # W&B is OFF unless `wandb_project` is set — tracking.resolve_backends turns it on by the
+  # key's mere presence, so it ships commented out. Uncomment with your own project to enable
+  # W&B; `group` is a free label.
+  # wandb_project: <your wandb project>
+  # group:         glm-5.3-flash_apps-taco
+# `--mode debug_minimal` overlays these onto rollout/logging for a plumbing check
+debug:
+  rollout_batch_size:   4
+  n_samples_per_prompt: 2
+  max_response_len:     256
+  num_rollout:          3
+  n_samples_per_eval_prompt: 1
+
+# ── rollout pipeline depth ────────────────────────────────────────────────────
+# How many rollouts the driver keeps in flight. 1 is the classic one-step-off loop: generate
+# batch t while training on t-1. Higher values overlap more, at the cost of training on a
+# policy N steps stale.
+#
+# THE VALUE HERE IS MEASURED, AND IT IS NOT THE SAME ON EVERY MODEL, because depth only helps
+# a sampler that is STARVING. Warm-mean step_s on apps/taco:
+#   35B  depth 1: 93.58 s   depth 2: 108.18 s  (+15.6% -- WORSE)   (GLM-5.2 / GLM-5.3-Flash: depth 2 not measured)
+#   Depth 2 is REFUSED here on measurement. rollout_generate_s goes 136.6 -> 243.7 s: this
+#   sampler is already near saturation (280 sequences per batch, KV ~10%, median 243 running),
+#   so a second batch in flight contends for decode slots instead of filling idle ones. The
+#   4B's win does not transfer, and shipping it here on the 4B's evidence would have cost 16%.
+#   e02 runs depth 0: its refill draws and samples the current policy inside the step, so it needs the
+#   synchronous loop, and training.main refuses refill at depth 1 or more.
+async_config:
+  max_steps_off_policy: 0

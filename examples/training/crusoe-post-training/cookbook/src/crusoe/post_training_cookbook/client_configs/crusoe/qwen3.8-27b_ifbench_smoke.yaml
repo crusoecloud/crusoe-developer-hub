@@ -1,0 +1,119 @@
+# ─── Qwen3.8-27B × IFBench — SMOKE (3 steps) ─────────────────────────────────────────
+# Same recipe as qwen3.8-27b_ifbench_smoke.yaml shrunk to prove the plumbing: head reachable,
+# adapter created, sampler export + hot-load, one forward_backward + optim_step per step,
+# constraint rewards scored, metrics logged. It asserts NOTHING about reward.
+# Build the data exactly as the e01 recipe's header describes; needs the same service.
+# Same base_model override caveat as e01 — see its header.
+
+paths:
+  model_name:     qwen3.8-27b_ifbench_smoke           # run name (wandb experiment, output subdir)
+  data:           /tmp/if_train.jsonl               # from `datasets if_multi --outdir <dir>`
+  val_data:       /tmp/if_val_indist.jsonl          # same build; the md5(prompt) % 64 slice
+  output_dir:     /tmp/qwen3.8-27b_ifbench_smoke
+
+data:
+  shuffle: true
+  chat_template_kwargs:
+    # Thinking OFF. This is a MEASUREMENT CHOICE, not the model's best setting: it makes the
+    # RL delta readable at a 2048-token cap. Measured on the base model over all 300 IFBench
+    # prompts, thinking-off/2048 scores .41 while thinking-on/32768 scores .79 — the vendor's
+    # reported 79.5 is the latter regime. Do NOT quote a number from this recipe against the
+    # model card.
+    enable_thinking: false
+
+# ─── which service, which base ─────────────────────────────────────────────────
+service:
+  # `crusoe` = the Crusoe Managed Post-Training service, the only backend. No base_url here: the address
+  # is a property of the cluster you brought up, not of the recipe — export CRUSOE_BASE_URL.
+  backend:     crusoe
+  base_model:  Qwen/Qwen3.8-27B        # must be in the service's training_client_base_models
+  # Kept at the e01 value: the MLP leaves are what must survive export and hot-load here.
+  train_mlp:   true
+
+lora:
+  # r16, as the e01 recipe: the service applies alpha 32, so the LoRA scale is 2.0, the scale
+  # the lr was tuned at. Alpha is not a wire field; the service fixes it.
+  rank: 16
+
+rollout:
+  num_rollout:          3
+  batch_size:           4
+  # 4, not 2. A group carries gradient only if its samples DISAGREE, and at 2 samples with
+  # ~29% per-response success most groups come out uniform — the first smoke logged
+  # `datums=0` on all three steps and never exercised a non-zero gradient.
+  n_samples_per_prompt: 4
+  # 2048, the same as e01. Shortening it was a false economy: these rows carry 2-5
+  # constraints, several of them about length, so a 512-token cap truncates the answers that
+  # need to be long and `all(constraints)` then fails for a reason that has nothing to do
+  # with the plumbing under test. The smoke is fast because it runs 3 steps of 4 prompts,
+  # not because responses are short.
+  max_response_len:     2048
+  max_prompt_len:       2048
+  # 1.0 and constant: the head computes training log-probs at temperature 1.0 by contract,
+  # so a rollout temperature != 1 would bias the importance ratio — validate_recipe refuses
+  # any other value. Constant also means length/entropy trends are attributable to learning.
+  temperature:          1.0
+  top_p:                0.95
+  top_k:                20
+
+grpo:
+  loss_fn:             importance_sampling
+  loss_mode:           token
+  dynamic_sampling:    true          # oversample, keep live (mixed-reward) groups first
+  oversample_factor:   2.0
+  normalize_advantages: true
+  rewards_normalization: false
+  token_level_loss:    true
+  # NO eps_clip / eps_clip_high, so the driver clips at its default 0.2/0.2 (ppo 0.8/1.2), like
+  # e01; see e01 for how this recipe was tuned.
+
+reward:
+  # `ifeval` -> scoring/ifeval.py (verifiable constraint checks); `code` is the sandbox
+  # scorer. No sandbox and no subprocess here: the checks are pure python and run in
+  # microseconds, so the ray fan-out the code arms need would be pure overhead. On the code
+  # runs reward was 60-78% of step time; here it is ~0.7%.
+  kind:                    ifeval
+  distributed:             false
+  num_workers:             64
+  # OFF: length shaping is the confound under test. This recipe's gain arrives with a 5x
+  # response-length collapse, so a length penalty would make the cause unattributable.
+  overlong_penalty_factor: 0.0
+
+optimizer:
+  # 6e-5 CONSTANT, tuned at LoRA scale 2.0, which is what the service's alpha 32 gives at r16.
+  # Two independent drivers on this lr tracked each other to a mean 1.5 pts on IFBench.
+  lr:              6.0e-5
+  min_lr:          6.0e-5
+  lr_decay_iters:  0
+  lr_warmup_iters: 15
+  beta1:           0.9
+  beta2:           0.98
+  eps:             1.0e-8
+  weight_decay:    0.1
+  clip_grad:       0.5
+
+training:
+  save_interval: 10        # eval-aligned, so a scored checkpoint is always retained
+
+logging:
+  eval_interval:             10
+  n_samples_per_eval_prompt: 1
+  eval_temperature:          1.0
+  # 541 = NO TRUNCATION. The three sets are ifbench 300 / ifeval 541 / indist 256, so every
+  # row of each is scored (n = 600 / 1082 / 512 at 2 samples). 300 here would silently
+  # truncate ifeval and make the number incomparable to a full-set one.
+  eval_max_prompts:          8
+  eval_datasets:
+    ifbench_test:  /tmp/ifbench_test.jsonl
+    ifeval:        /tmp/ifeval.jsonl
+    if_val_indist: /tmp/if_val_indist.jsonl
+  wandb_project:  crusoe-post-training-cookbook
+  group:          qwen3.8-27b_ifbench
+
+# `--mode debug_minimal` overlays these onto rollout/logging for a plumbing check
+debug:
+  rollout_batch_size:   4
+  n_samples_per_prompt: 2
+  max_response_len:     256
+  num_rollout:          3
+  n_samples_per_eval_prompt: 1

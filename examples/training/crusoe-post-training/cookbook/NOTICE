@@ -1,0 +1,35 @@
+crusoe-post-training-cookbook — attribution for vendored third-party code
+===================================================================
+
+This package vendors one third-party component. Everything else is original.
+
+1. IFEvalG constraint checkers  (Apache-2.0)  — vendored, modified only as listed below
+----------------------------------------------------------------------------------------
+    Source:  https://github.com/allenai/open-instruct
+    License: Apache License 2.0
+    Commit:  e6c3044aa6201c8bfa4573c1b03142af599e730d   (one-time vendoring, no upstream tracking)
+    Upstream path: open_instruct/IFEvalG/
+
+Vendored files (each retains its upstream Apache-2.0 header verbatim):
+    src/crusoe/post_training_cookbook/scoring/ifevalg/instructions.py
+    src/crusoe/post_training_cookbook/scoring/ifevalg/instructions_registry.py
+    src/crusoe/post_training_cookbook/scoring/ifevalg/instructions_util.py
+
+Modifications (Apache-2.0 section 4(b)), and nothing else:
+    - each file starts with a three-line comment exempting it from this package's linter;
+    - in instructions.py and instructions_registry.py, the import of the sibling module
+      (`from open_instruct.IFEvalG import ...`) is rewritten as a relative import
+      (`from . import ...`), so the files import from this package.
+
+WHY VENDORED RATHER THAN DEPENDED ON. open-instruct is not on PyPI, and a git install pulls
+its full training stack for three modules. More importantly these checkers ARE the grading
+contract for `allenai/IF_multi_constraints_upto5`: that corpus was generated against this
+registry, and against any other one 82% of its rows are unsatisfiable by any output and
+score 0 silently. Pinning the bytes is what makes the reward reproducible. See
+`src/crusoe/post_training_cookbook/scoring/ifeval.py` for the measured coverage table — it
+is the only importer, which is why the checkers sit beside it under `scoring/`.
+
+NOT VENDORED, and deliberately not declarable as a dependency: the `ifbench` registry, which
+grades the out-of-distribution eval set. It is not on PyPI either, so it cannot be a
+dependency of a published wheel; install it explicitly with a pinned sha (see the `ifeval`
+extra in pyproject.toml). An unpinned grader silently changes the metric.
